@@ -333,7 +333,8 @@ class WanT5EncoderModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                     from safetensors.torch import load_file
                     state_dict = load_file(pretrained_model_path)
                 else:
-                    state_dict = torch.load(pretrained_model_path, map_location="cpu")
+                    # Memory-mapped: the weights stay reclaimable page cache instead of private RAM.
+                    state_dict = torch.load(pretrained_model_path, map_location="cpu", mmap=True)
 
                 if diffusers_version >= "0.33.0":
                     # Diffusers has refactored `load_model_dict_into_meta` since version 0.33.0 in this commit:

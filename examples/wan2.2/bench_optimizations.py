@@ -1,22 +1,23 @@
 # Copyright(C) [2026] Advanced Micro Devices, Inc. All rights reserved.
-"""Measure per-tier inference optimization speedups.
+"""Measure inference speed of the optimization levels (see microworld/opt_config.py).
 
 Reuses predict_causal_action_evalcase.build_pipeline so weight loading matches
-production inference. Each tier must run in a separate process because all
+production inference. Each level must run in a separate process because the
 switches are read from environment variables at import time.
 
-    # A baseline (all off)
-    python3 examples/wan2.2/bench_optimizations.py --tag A
-    # F all on
-    WAN_ADALN_FUSION=script WAN_RMSNORM_FUSION=script WAN_QKV_FUSION=1 \
-    WAN_CTX_CACHE=1 WAN_ATTN_AITER=1 python3 examples/wan2.2/bench_optimizations.py --tag F
+    # baseline (original code)
+    python3 examples/wan2.2/bench_optimizations.py --tag base
+    # GPU-agnostic optimizations
+    WAN_OPT=1 python3 examples/wan2.2/bench_optimizations.py --tag generic
+    # + AMD-only kernels
+    WAN_OPT=1 WAN_OPT_AMD=1 python3 examples/wan2.2/bench_optimizations.py --tag amd
 
 Generation time is measured per chunk by hooking pipeline._snapshot_caches (once
 per chunk before the denoise loop), syncing at chunk boundaries. Steady-state
 window defaults to chunk 8 onward: local_attn_size=21 latent frames = 7 chunks
 until the KV window fills at chunk 8.
 
---dump_latents saves generated latents as .pt for cross-tier equivalence checks.
+--dump_latents saves generated latents as .pt for cross-level comparisons.
 """
 import argparse
 import json
@@ -40,7 +41,7 @@ from microworld.utils.utils import get_image_to_video_latent, parse_action_list 
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--tag", type=str, default="run", help="Tier label for output filenames")
+    p.add_argument("--tag", type=str, default="run", help="Label for output filenames")
     p.add_argument("--config_path", type=str, default="config/wan2.2/wan_civitai_5b.yaml")
     p.add_argument("--model_name", type=str, default="models/Diffusion_Transformer/Wan2.2-TI2V-5B")
     p.add_argument("--action_checkpoint_path", type=str,
@@ -172,9 +173,7 @@ def main():
     fps = args.chunk_size * 1000.0 / st.median(steady)
     summary = {
         "tag": args.tag,
-        "env": {k: os.environ.get(k, "")
-                for k in ("WAN_ADALN_FUSION", "WAN_RMSNORM_FUSION", "WAN_QKV_FUSION",
-                          "WAN_CTX_CACHE", "WAN_ATTN_AITER")},
+        "env": {k: os.environ.get(k, "") for k in ("WAN_OPT", "WAN_OPT_AMD")},
         "video_length": video_length,
         "guidance_scale": args.guidance_scale,
         "steady_first": args.steady_first,

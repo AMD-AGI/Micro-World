@@ -24,6 +24,7 @@ from ..parallel import (get_sequence_parallel_rank,
                         usp_attn_forward)
 from ..utils import cfg_skip
 from .cache_utils import TeaCache
+from .. import opt_config
 from . import fused_ops
 
 try:
@@ -38,25 +39,21 @@ try:
 except ModuleNotFoundError:
     FLASH_ATTN_2_AVAILABLE = False
 
-# AITER (AMD's ROCm operator library, `pip install amd-aiter`) ships an
+# WAN_OPT_AMD=1: AITER (AMD's ROCm operator library, `pip install amd-aiter`) ships a
 # flash_attn_varlen_func with the same signature as flash_attn's, but backed by
 # AMD's own FMHA kernels instead of Composable Kernel. On MI350X/gfx950 it is
-# ~2.5x faster than the CK path at this model's shapes. Opt-in because it is
-# not bit-identical to CK (both agree with SDPA to within bf16 rounding).
-AITER_ATTENTION = os.environ.get("WAN_ATTN_AITER", "0").strip() == "1"
+# ~2.5x faster than the CK path at this model's shapes. Not bit-identical to CK
+# (both agree with SDPA to within bf16 rounding).
+AITER_ATTENTION = opt_config.AMD
 if AITER_ATTENTION:
     try:
         import aiter
+        from . import attn_splitkv as _attn_splitkv
     except ImportError as _exc:
         warnings.warn(
-            f"[wan] WAN_ATTN_AITER=1 but aiter is not importable ({_exc!r}); "
+            f"[wan] WAN_OPT_AMD=1 but aiter is not importable ({_exc!r}); "
             f"falling back to the default flash_attn backend.")
         AITER_ATTENTION = False
-print(
-    f"[wan] attention varlen backend = "
-    f"{'aiter' if AITER_ATTENTION else 'flash_attn (CK)'}. "
-    f"Set WAN_ATTN_AITER=1 to use AITER's FMHA kernels (requires amd-aiter)."
-)
 
 try:
     major, minor = torch.cuda.get_device_capability(0)
@@ -79,6 +76,24 @@ except:
     except:
         sageattn = None
         SAGE_ATTENTION_AVAILABLE = False
+
+_CU_SEQLENS_CACHE = {}
+
+
+def _uniform_cu_seqlens(b, length, device):
+    """cu_seqlens = [0, L, 2L, ..., bL] (int32) for b equal-length sequences, built on-device
+    with fill + cat + cumsum. WAN_OPT=1 caches it per (b, L, device) instead of rebuilding it
+    on every call (never while a graph capture is in progress: its memory would belong to the
+    graph)."""
+    key = (b, length, device)
+    t = _CU_SEQLENS_CACHE.get(key)
+    if t is None:
+        lens = torch.full((b,), length, dtype=torch.int32, device=device)
+        t = torch.cat([lens.new_zeros([1]), lens]).cumsum(0, dtype=torch.int32)
+        if opt_config.GENERIC and not (t.is_cuda and torch.cuda.is_current_stream_capturing()):
+            _CU_SEQLENS_CACHE[key] = t
+    return t
+
 
 def flash_attention(
     q,
@@ -115,17 +130,23 @@ def flash_attention(
     # params
     b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype
 
+    # Under-filled long-KV shapes (self-attention: 72 asm workgroups on 256 CUs): split the
+    # keys into S chunks run as S batch entries of the asm kernel, then merge by log-sum-exp.
+    if (AITER_ATTENTION and q_lens is None and k_lens is None and q_scale is None
+            and not (version == 3 and FLASH_ATTN_3_AVAILABLE)):
+        n_split = _attn_splitkv.can_use(q, k, v, causal, window_size, dropout_p)
+        if n_split > 1:
+            return _attn_splitkv.splitkv_attention(
+                q, k, v, n_split, softmax_scale).type(out_dtype)
+
     def half(x):
         return x if x.dtype in half_dtypes else x.to(dtype)
 
     # preprocess query
+    cu_q = cu_k = None
     if q_lens is None:
         q = half(q.flatten(0, 1))
-        # Fill directly on-device (GPU-side kernel) instead of building the
-        # tensor on host and copying it over: avoids a hipMemcpyWithStream
-        # HtoD on every single attention() call (this is the dominant path
-        # since callers never pass q_lens explicitly).
-        q_lens = torch.full((b,), lq, dtype=torch.int32, device=q.device)
+        cu_q = _uniform_cu_seqlens(b, lq, q.device)
     else:
         q = half(torch.cat([u[:v] for u, v in zip(q, q_lens)]))
 
@@ -133,7 +154,7 @@ def flash_attention(
     if k_lens is None:
         k = half(k.flatten(0, 1))
         v = half(v.flatten(0, 1))
-        k_lens = torch.full((b,), lk, dtype=torch.int32, device=k.device)
+        cu_k = _uniform_cu_seqlens(b, lk, k.device)
     else:
         k = half(torch.cat([u[:v] for u, v in zip(k, k_lens)]))
         v = half(torch.cat([u[:v] for u, v in zip(v, k_lens)]))
@@ -149,6 +170,13 @@ def flash_attention(
             'Flash attention 3 is not available, use flash attention 2 instead.'
         )
 
+    if cu_q is None:
+        cu_q = torch.cat([q_lens.new_zeros([1]), q_lens]).cumsum(
+            0, dtype=torch.int32).to(q.device, non_blocking=True)
+    if cu_k is None:
+        cu_k = torch.cat([k_lens.new_zeros([1]), k_lens]).cumsum(
+            0, dtype=torch.int32).to(q.device, non_blocking=True)
+
     # apply attention
     if (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE:
         # Note: dropout_p, window_size are not supported in FA3 now.
@@ -156,10 +184,8 @@ def flash_attention(
             q=q,
             k=k,
             v=v,
-            cu_seqlens_q=torch.cat([q_lens.new_zeros([1]), q_lens]).cumsum(
-                0, dtype=torch.int32).to(q.device, non_blocking=True),
-            cu_seqlens_k=torch.cat([k_lens.new_zeros([1]), k_lens]).cumsum(
-                0, dtype=torch.int32).to(q.device, non_blocking=True),
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
             seqused_q=None,
             seqused_k=None,
             max_seqlen_q=lq,
@@ -175,10 +201,8 @@ def flash_attention(
             q=q,
             k=k,
             v=v,
-            cu_seqlens_q=torch.cat([q_lens.new_zeros([1]), q_lens]).cumsum(
-                0, dtype=torch.int32).to(q.device, non_blocking=True),
-            cu_seqlens_k=torch.cat([k_lens.new_zeros([1]), k_lens]).cumsum(
-                0, dtype=torch.int32).to(q.device, non_blocking=True),
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
             max_seqlen_q=lq,
             max_seqlen_k=lk,
             dropout_p=dropout_p,
@@ -265,8 +289,10 @@ def sinusoidal_embedding_1d(dim, position):
     position = position.type(torch.float64)
 
     # calculation
-    sinusoid = torch.outer(
-        position, torch.pow(10000, -torch.arange(half).to(position).div(half)))
+    # WAN_OPT=1 builds the arange directly on position's device: same values, but no blocking
+    # pageable H2D copy (which also could not be captured into a graph).
+    arange = torch.arange(half, device=position.device if opt_config.GENERIC else None)
+    sinusoid = torch.outer(position, torch.pow(10000, -arange.to(position).div(half)))
     x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
     return x
 
@@ -337,9 +363,7 @@ class WanRMSNorm(nn.Module):
         Args:
             x(Tensor): Shape [B, L, C]
         """
-        # Fused via fused_ops (see that module for the WAN_RMSNORM_FUSION=
-        # eager|script backend switch; default 'eager' is numerically
-        # identical to the original `self._norm(x) * self.weight`).
+        # == self._norm(x) * self.weight (one Triton kernel with WAN_OPT=1, see fused_ops).
         return fused_ops.rms_norm(x, self.weight, self.eps)
 
     def _norm(self, x):
@@ -433,7 +457,7 @@ class WanT2VCrossAttention(WanSelfAttention):
         b, n, d = x.size(0), self.num_heads, self.head_dim
 
         # compute query, key, value
-        q = self.norm_q(self.q(x.to(dtype))).view(b, -1, n, d)
+        q = self.norm_q(fused_ops.proj(self.q, x.to(dtype))).view(b, -1, n, d)
         # k/v depend only on the prompt context, so they are served from the
         # cross-chunk cache when it is enabled (see fused_ops.cross_attn_kv).
         k, v = fused_ops.cross_attn_kv(self, context, dtype, b, n, d)
@@ -449,7 +473,7 @@ class WanT2VCrossAttention(WanSelfAttention):
 
         # output
         x = x.flatten(2)
-        x = self.o(x)
+        x = fused_ops.proj(self.o, x)
         return x
 
 
@@ -650,6 +674,19 @@ class Head(nn.Module):
             x(Tensor): Shape [B, L1, C]
             e(Tensor): Shape [B, C]
         """
+        if e.dim() == 3 and e.shape[1] != x.shape[1] and e.shape[1] > 0 \
+                and x.shape[1] % e.shape[1] == 0:
+            # Per-frame time embedding e: [B, F, C] with L = F * HW tokens. Identical fp32
+            # elementwise math to the per-token path, just broadcast over each frame's tokens
+            # (no [B, 2, L, C] fp32 modulation tensor is materialized).
+            B, L, C = x.shape
+            nf = e.shape[1]
+            em = self.modulation.unsqueeze(2) + e.unsqueeze(1)  # [B, 2, F, C]
+            shift = em[:, 0].unsqueeze(2)
+            scale = em[:, 1].unsqueeze(2)
+            xn = self.norm(x).view(B, nf, L // nf, C)
+            x = (xn * (1 + scale) + shift).view(B, L, C)
+            return self.head(x.to(dtype))
         if e.dim() == 2:
             e = (self.modulation + e.unsqueeze(1)).chunk(2, dim=1)
         elif e.dim() == 3:

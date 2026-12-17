@@ -8,9 +8,11 @@ import torch.nn as nn
 from diffusers.configuration_utils import register_to_config
 from einops import rearrange
 
+from .. import opt_config
 from ..utils import cfg_skip
 from . import fused_ops
 from .wan_adaln_action import ActionModule
+from .wan_causal_adaln_action_opt import ActionAdaLNOptMixin
 from .wan_causal_transformer3d import CausalWanAttentionBlock, CausalWanTransformer3DModel, patchify_via_linear
 from .wan_transformer3d import sinusoidal_embedding_1d
 
@@ -52,7 +54,7 @@ class AdaLNCausalWanAttentionBlock(CausalWanAttentionBlock):
         return x
     
     
-class CausalWanActionAdaLNModel(CausalWanTransformer3DModel):
+class CausalWanActionAdaLNModel(ActionAdaLNOptMixin, CausalWanTransformer3DModel):
     r"""
     Wan diffusion backbone supporting both text-to-video and image-to-video.
     """
@@ -180,6 +182,10 @@ class CausalWanActionAdaLNModel(CausalWanTransformer3DModel):
         dtype = x.dtype
         if self.freqs.device != device and torch.device(type="meta") != device:
             self.freqs = self.freqs.to(device)
+        if opt_config.GENERIC and self._use_fast_forward(x, t, seq_len, kv_caches, clean_x, y, clip_fea):
+            # per-frame AdaLN + graph replay, see wan_causal_adaln_action_opt.py
+            return self._forward_fast(x, t, context, mouse_actions, keyboard_actions,
+                                      action_context_scale, kv_caches, current_start, frame_offset)
 
         if y is not None:
             x = torch.cat([x, y], dim=1)

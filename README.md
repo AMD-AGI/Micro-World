@@ -322,8 +322,8 @@ action rollout chunk by chunk. The load order is the same as
 `causal-forcing-init` checkpoint, causal LoRA, action adaLN, then the DMD student LoRA. Weight loading
 takes a couple of minutes; the port accepts connections after that.
 
-Run it from the repository root, inside the ROCm container. The environment
-variables are the tier-F generator optimizations (see below) and are read at
+Run it from the repository root, inside the ROCm container. `WAN_OPT` /
+`WAN_OPT_AMD` select the inference optimization level (see below) and are read at
 import time, so they have to be set on the same command.
 
 ```bash
@@ -334,9 +334,7 @@ BASE_LORA_PATH=ckpts/causal-lora/lora_diffusion_pytorch_model.safetensors
 ACTION_CHECKPOINT_PATH=ckpts/action
 STUDENT_LORA_PATH=ckpts/dmd-lora/lora_diffusion_pytorch_model.safetensors
 
-CUDA_VISIBLE_DEVICES=0 \
-WAN_ADALN_FUSION=script WAN_RMSNORM_FUSION=script WAN_QKV_FUSION=1 \
-WAN_CTX_CACHE=1 WAN_ATTN_AITER=1 GPU_ARCHS=gfx950 \
+CUDA_VISIBLE_DEVICES=0 WAN_OPT=1 WAN_OPT_AMD=1 GPU_ARCHS=gfx950 \
 python -u examples/wan2.2/demo.py \
   --model_name ckpts/models/Diffusion_Transformer/Wan2.2-TI2V-5B \
   --causal_model_pt "$TRANSFORMER_PATH" \
@@ -353,6 +351,38 @@ python -u examples/wan2.2/demo.py \
 
 Omit `--light_vae` to decode with the Wan VAE. `--host 0.0.0.0` makes the page
 reachable at `http://<machine>:5002`.
+
+### 24 GB GPUs
+
+`--low_vram` fits the demo on a 24 GB card such as the Radeon RX 7900 XTX. Use it together
+with `--light_vae` and `WAN_OPT=1` only, because `WAN_OPT_AMD` is gfx950-specific.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 WAN_OPT=1 python -u examples/wan2.2/demo.py \
+  ...same model arguments as above... \
+  --light_vae ckpts/light_vae --low_vram
+```
+
+| Change | VRAM saved |
+| --- | --- |
+| T5 text encoder stays in host memory (memory-mapped) and is streamed to the GPU per prompt; embeddings are cached per prompt | 11.4 GB |
+| KV cache holds the attention window (sink + 21 latent frames) plus 2 chunks, compacted between chunks, instead of the whole video | 6 GB at 401 frames |
+| Wan VAE decoder is dropped (only its encoder is used, for the first frame) | 1.1 GB |
+| No unconditional KV cache when CFG is 1.0 (all modes) | 8.2 GB at 401 frames |
+| Fused QKV / KV / action weights share storage with the original layers (`WAN_OPT=1`, all modes) | 4.5 GB |
+
+On MI350X with a 24 GB allocator cap, a 401-frame rollout peaks at 17.7 GB
+allocated (20.0 GB reserved), compared with 36.5 GB without `--low_vram`. The
+streamed latents are bit-identical to the full-cache path and the time per chunk is
+unchanged. Each new prompt takes about 1–2 s longer while T5 streams in.
+
+`--low_vram` also keeps host RAM low enough for a 32 GB machine. The transformer is
+built directly on the GPU from the memory-mapped causal checkpoint plus the action keys,
+so the base Wan weights (only their config is read) and the full action checkpoint are
+never loaded. T5 stays memory-mapped and is uploaded through a pinned staging buffer, so
+its 11.4 GB is reclaimable page cache rather than process memory. The demo process then
+peaks at 5.3 GB of private memory during loading and holds 2.3 GB afterwards. If the
+page cache is evicted, the next new prompt re-reads T5 from disk.
 
 ### Page
 
@@ -395,65 +425,52 @@ process restart, because Flask caches templates when debug mode is off.
 
 ## Inference optimizations (2.0)
 
-2.0 causal inference ships a ladder of optional speedups for the diffusion
-generator and VAE decode. Every switch is **opt-in** and read from environment
-variables at **import time**, so you must export them **before** starting the
-Python process (or prefix them on the command line). With all switches unset,
-behaviour is identical to the pre-optimization code path.
+We used [GEAK](https://github.com/AMD-AGI/GEAK)'s
+[`kernel_workflow`](https://github.com/AMD-AGI/GEAK/tree/main/kernel_workflow)
+to identify and benchmark optimizations for Micro-World 2.0 streaming inference
+on AMD Instinct™ MI350X GPUs. These include fused Triton kernels for normalization
+and RoPE, split-KV attention, and hipBLASLt algorithm selection for each GEMM
+shape. GEAK is not required to run inference.
 
-These optimizations target **streaming inference** (small per-chunk tensors).
-Leave them unset during training.
+2.0 causal inference has two optional optimization levels for the diffusion
+generator, selected by two environment variables read at **import time**
+(`microworld/opt_config.py`), so set them **before** starting the Python process
+(or prefix them on the command line):
 
-### Optimization tiers
-
-Each tier adds one item on top of the previous one:
-
-| Tier | What it adds | Switch | Equivalence |
+| Level | Switches | What runs | Hardware |
 | --- | --- | --- | --- |
-| A | Baseline (all off) | — | — |
-| B | AdaLN elementwise fusion (`modulate` + `gated_residual`) | `WAN_ADALN_FUSION=script` | bit-exact |
-| C | RMSNorm fusion | `WAN_RMSNORM_FUSION=script` | bit-exact |
-| D | Self-attn QKV / cross-attn KV projection GEMM fusion | `WAN_QKV_FUSION=1` | bit-exact |
-| E | Prompt context cache (text embedding + cross-attn k/v across steps/chunks) | `WAN_CTX_CACHE=1` | bit-exact |
-| F | AITER varlen FMHA attention backend | `WAN_ATTN_AITER=1` | numerically equivalent |
-| G | Lightweight TurboVAED decoder (decode only) | `--light_vae <weights_dir>` | lossy |
+| Baseline | (none) | The original code path | any |
+| Generic | `WAN_OPT=1` | Fused AdaLN / RMSNorm / QKV, prompt-context cache, per-frame AdaLN, Triton RoPE and norm kernels, host-sync-free KV bookkeeping, CUDA/HIP graph replay of the steady-state forward | any CUDA or ROCm GPU (Triton) |
+| AMD | `WAN_OPT=1 WAN_OPT_AMD=1` | Generic, plus AITER flash attention with split-KV and solution-pinned hipBLASLt GEMMs | ROCm (MI350X / gfx950) |
 
-Tiers A–E are bit-exact versus the original path. F swaps the flash-attn
-Composable Kernel backend for AITER's FMHA: not bit-identical, but same
-information (deviation vs SDPA is smaller than CK). G replaces only the VAE
-decoder and trades a small amount of decode fidelity for ~4× faster decode.
+Steady-state generation per 3-latent-frame chunk on MI350X
+(`bench_optimizations.py`, 352x640, 4-step DMD, no CFG):
 
-Additional always-on code paths (no env var): non-overlapping `patchify_via_linear`,
-on-device sequence lengths, and `embed_context()` for cross-attention.
-
-### Recommended production config (tier F)
+| Level | ms / chunk | Speedup |
+| --- | --- | --- |
+| Baseline | 317.1 | 1.0x |
+| Generic | 108.6 | 2.9x |
+| AMD | 71.2 | 4.5x |
 
 ```bash
-export WAN_ADALN_FUSION=script
-export WAN_RMSNORM_FUSION=script
-export WAN_QKV_FUSION=1
-export WAN_CTX_CACHE=1
-export WAN_ATTN_AITER=1   # requires amd-aiter; falls back to CK if missing
-
-bash scripts/wan2.2/predict_causal_action_dmd_mix.sh
+WAN_OPT=1 WAN_OPT_AMD=1 bash scripts/wan2.2/predict_causal_action_dmd_mix.sh
 ```
 
-DMD few-step inference should use `--guidance_scale 1.0` (no CFG), as in the
-launcher above.
+The AMD level needs `pip install amd-aiter`; the hipBLASLt extension
+(`microworld/models/csrc/mw_hipblaslt.cpp`) is compiled on first use. A missing
+piece falls back to the generic path with a warning.
 
-Install AITER on ROCm when enabling tier F:
+With both switches unset the outputs are bit-identical to the original code.
+The optimized levels change the bf16 rounding order (fused kernels, different
+GEMM / attention kernels), so they are numerically equivalent but not bit-exact;
+each level is deterministic for a fixed input. The first chunks are slower
+while graphs are captured and the KV window fills. These paths target
+streaming inference only: leave both switches unset during training. DMD
+few-step inference should use `--guidance_scale 1.0` (no CFG).
 
-```bash
-pip install amd-aiter
-```
+### Lightweight VAE decoder (optional)
 
-Optional self-check flags (cross-check fused paths against eager on every call):
-`WAN_ADALN_FUSION_SELFCHECK=1`, `WAN_RMSNORM_FUSION_SELFCHECK=1`,
-`WAN_QKV_FUSION_SELFCHECK=1`, `WAN_CTX_CACHE_SELFCHECK=1`.
-
-### Lightweight VAE decoder (tier G, optional)
-
-Tier G swaps only the **VAE decode** step: the Wan encoder and latent space are
+`--light_vae` swaps only the **VAE decode** step: the Wan encoder and latent space are
 unchanged (48 channels, 4× temporal / 16× spatial compression). A smaller
 **TurboVAED** decoder from
 [amd/HummingbirdXT](https://huggingface.co/amd/HummingbirdXT/tree/main/vae/wan22_v1_tiling_16_12)
@@ -487,13 +504,10 @@ previous chunk's last latent frame as left context so per-chunk pixel output
 aligns with the original causal VAE. Only decoder weights are loaded; the
 encoder path is untouched.
 
-**Usage** (typically on top of tier F):
+**Usage** (independent of the optimization level):
 
 ```bash
-export WAN_ADALN_FUSION=script WAN_RMSNORM_FUSION=script WAN_QKV_FUSION=1 \
-       WAN_CTX_CACHE=1 WAN_ATTN_AITER=1
-
-python examples/wan2.2/predict_causal_action_evalcase.py \
+WAN_OPT=1 WAN_OPT_AMD=1 python examples/wan2.2/predict_causal_action_evalcase.py \
   ... \
   --light_vae ckpts/light_vae
 ```
@@ -501,26 +515,19 @@ python examples/wan2.2/predict_causal_action_evalcase.py \
 Omit `--light_vae` (or pass an empty string) to keep the original Wan VAE
 decoder. TurboVAED depends on `timm`, already listed in `requirements.txt`.
 
-### Benchmark per tier
+### Benchmark per level
 
-Because switches are process-global, measure each tier in a **separate**
+Because the switches are process-global, measure each level in a **separate**
 process:
 
 ```bash
-# Tier A baseline (all off)
-python3 examples/wan2.2/bench_optimizations.py --tag A
-
-# Tier F (all generator optimizations on)
-WAN_ADALN_FUSION=script WAN_RMSNORM_FUSION=script WAN_QKV_FUSION=1 \
-WAN_CTX_CACHE=1 WAN_ATTN_AITER=1 \
-python3 examples/wan2.2/bench_optimizations.py --tag F
+python3 examples/wan2.2/bench_optimizations.py --tag base
+WAN_OPT=1 python3 examples/wan2.2/bench_optimizations.py --tag generic
+WAN_OPT=1 WAN_OPT_AMD=1 python3 examples/wan2.2/bench_optimizations.py --tag amd
 ```
 
 Results are written under `samples/bench/`. Use `--dump_latents` to save
-latents for cross-tier equivalence checks.
-
-Implementation details and env-var semantics live in
-`microworld/models/fused_ops.py`.
+latents for cross-level comparisons.
 
 # Micro-World 1.0
 
@@ -838,5 +845,9 @@ We observe that fully decoupling the action module from game-specific styles in 
 
 # Acknowledgement
 Our codebase is built upon [Wan2.1](https://github.com/Wan-Video/Wan2.1/), [VideoX-Fun](https://github.com/aigc-apps/VideoX-Fun). We sincerely thank the authors for open-sourcing their excellent codebases. 
+
+We thank the [GEAK](https://github.com/AMD-AGI/GEAK) team for open-sourcing the
+GPU kernel optimization workflow we used to develop the
+[Micro-World 2.0 inference optimizations](#inference-optimizations-20).
 
 Our datasets are collected using [MineDojo](https://github.com/MineDojo/MineDojo) and captioned with [miniCPM-V](https://github.com/OpenBMB/MiniCPM-V). We also extend our appreciation to the respective teams for their high-quality tools and contributions.

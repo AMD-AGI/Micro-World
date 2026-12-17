@@ -7,6 +7,7 @@ import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
 
+from .. import opt_config
 from .pipeline_wan_action_t2w import draw_keys_on_frame, overlay_icon, parse_config
 from .pipeline_wan_causal import WanCausalPipeline, WanPipelineOutput
 
@@ -242,6 +243,9 @@ class WanCausalDMDPipeline(WanCausalPipeline):
             start_latent_frame = ref_frames
 
         num_chunks = math.ceil((latent_frames - start_latent_frame) / chunk_size)
+        # WAN_OPT=1 reads the timestep schedule back to the host once here, instead of with a
+        # GPU->CPU sync (.item()) on every denoising step below.
+        timesteps_host = backward_timesteps.long().tolist() if opt_config.GENERIC else None
         for c_idx, f_start in enumerate(range(start_latent_frame, latent_frames, chunk_size)):
             f_end = min(f_start + chunk_size, latent_frames)
             new_frames = f_end - f_start
@@ -261,7 +265,7 @@ class WanCausalDMDPipeline(WanCausalPipeline):
 
                 t_chunk = torch.full(
                     (batch_size, new_frames),
-                    t_scalar.long().item(),
+                    timesteps_host[k] if opt_config.GENERIC else t_scalar.long().item(),
                     device=device,
                     dtype=torch.long,
                 )

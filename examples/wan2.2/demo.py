@@ -149,6 +149,10 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=43)
 
     parser.add_argument("--save_dir", type=str, default="samples/wan-videos-causal-action-dmd")
+    parser.add_argument("--low_vram", action="store_true",
+                        help="For ~24 GB GPUs and 32 GB hosts: T5 offloaded to CPU, KV cache bounded to "
+                             "the attention window, Wan VAE decoder dropped when --light_vae is set, "
+                             "transformer built on the GPU from the used weights only.")
     return parser.parse_args()
 
 
@@ -214,14 +218,54 @@ base_subpath = config["transformer_additional_kwargs"].get("transformer_low_nois
 pretrained_path = os.path.join(args.model_name, base_subpath) if args.causal_model_pt else (
     args.transformer_path if args.transformer_path is not None else os.path.join(args.model_name, base_subpath)
 )
-transformer = CausalWanActionAdaLNModel.from_pretrained(
-    pretrained_path,
-    transformer_additional_kwargs=OmegaConf.to_container(config["transformer_additional_kwargs"]),
-    # Action modules are absent from the base checkpoint. Materialize them so the
-    # later in-place load is not a no-op on meta tensors.
-    low_cpu_mem_usage=not bool(args.action_checkpoint_path),
-    torch_dtype=weight_dtype,
-)
+# --low_vram (32 GB hosts): the causal checkpoint replaces every base weight except the action
+# modules, so the base checkpoint is only read for its config. Parameters are created empty on
+# the GPU and filled from the memory-mapped causal checkpoint and the action keys only.
+lean_load = args.low_vram and bool(args.causal_model_pt)
+
+
+def _empty_transformer_on_device(path):
+    import accelerate
+    with open(os.path.join(path, "config.json")) as f:
+        cfg = json.load(f)
+    kwargs = OmegaConf.to_container(config["transformer_additional_kwargs"])
+    for key, new_key in kwargs.get("dict_mapping", {}).items():
+        kwargs[new_key] = cfg[key]
+    with accelerate.init_empty_weights():
+        model = CausalWanActionAdaLNModel.from_config(cfg, **kwargs)
+    model.to(weight_dtype)
+    for module in model.modules():
+        for name, p in module._parameters.items():
+            if p is not None:
+                module._parameters[name] = torch.nn.Parameter(
+                    torch.empty(p.shape, dtype=p.dtype, device=device), requires_grad=p.requires_grad)
+    return model
+
+
+def _read_action_state_dict(path):
+    from safetensors import safe_open
+    sd = {}
+    for f in sorted(os.listdir(path)):
+        if f.endswith(".safetensors"):
+            with safe_open(os.path.join(path, f), framework="pt", device="cpu") as st:
+                for k in st.keys():
+                    if k.startswith("action_preprocess") or "action_adaLN_modulation" in k:
+                        sd[k] = st.get_tensor(k).to(weight_dtype)
+    return sd
+
+
+if lean_load:
+    transformer = _empty_transformer_on_device(pretrained_path)
+    unloaded_params = {n for n, _ in transformer.named_parameters()}
+else:
+    transformer = CausalWanActionAdaLNModel.from_pretrained(
+        pretrained_path,
+        transformer_additional_kwargs=OmegaConf.to_container(config["transformer_additional_kwargs"]),
+        # Action modules are absent from the base checkpoint. Materialize them so the
+        # later in-place load is not a no-op on meta tensors.
+        low_cpu_mem_usage=not bool(args.action_checkpoint_path),
+        torch_dtype=weight_dtype,
+    )
 
 
 configure_causal_teacher_forcing(
@@ -238,10 +282,13 @@ if args.causal_model_pt:
         from safetensors.torch import load_file
         causal_sd = load_file(args.causal_model_pt)
     else:
-        causal_sd = torch.load(args.causal_model_pt, map_location="cpu")
+        causal_sd = torch.load(args.causal_model_pt, map_location="cpu", mmap=lean_load)
     causal_sd = _normalize_transformer_state_dict_keys(_unwrap_transformer_state_dict(causal_sd))
     missing, unexpected = transformer.load_state_dict(causal_sd, strict=False)
     print(f"  transformer missing keys: {len(missing)}, unexpected keys: {len(unexpected)}")
+    if lean_load:
+        unloaded_params -= set(causal_sd)
+    del causal_sd
 
 if args.student_base_lora_path:
     print(f"Merging base LoRA: {args.student_base_lora_path}")
@@ -249,19 +296,28 @@ if args.student_base_lora_path:
 
 if args.action_checkpoint_path:
     print(f"Loading action modules from: {args.action_checkpoint_path}")
-    action_model = CausalWanActionAdaLNModel.from_pretrained(
-        args.action_checkpoint_path,
-        transformer_additional_kwargs=OmegaConf.to_container(config["transformer_additional_kwargs"]),
-        low_cpu_mem_usage=True,
-        torch_dtype=weight_dtype,
-    )
-    action_sd = {
-        k: v for k, v in action_model.state_dict().items()
-        if k.startswith("action_preprocess") or "action_adaLN_modulation" in k
-    }
+    if lean_load:
+        action_sd = _read_action_state_dict(args.action_checkpoint_path)
+        unloaded_params -= set(action_sd)
+    else:
+        action_model = CausalWanActionAdaLNModel.from_pretrained(
+            args.action_checkpoint_path,
+            transformer_additional_kwargs=OmegaConf.to_container(config["transformer_additional_kwargs"]),
+            low_cpu_mem_usage=True,
+            torch_dtype=weight_dtype,
+        )
+        action_sd = {
+            k: v for k, v in action_model.state_dict().items()
+            if k.startswith("action_preprocess") or "action_adaLN_modulation" in k
+        }
+        del action_model
     _, unexpected = transformer.load_state_dict(action_sd, strict=False)
     print(f"  loaded {len(action_sd)} action params; unexpected keys: {len(unexpected)}")
-    del action_model
+    del action_sd
+
+if lean_load and unloaded_params:
+    raise RuntimeError(f"--low_vram: {len(unloaded_params)} transformer parameters not found in the "
+                       f"causal or action checkpoints, e.g. {sorted(unloaded_params)[:5]}")
 
 if args.student_lora_path:
     print(f"Merging DMD student LoRA: {args.student_lora_path}")
@@ -319,7 +375,32 @@ pipeline = PipelineCls(
     text_encoder=text_encoder,
     scheduler=scheduler,
 )
-pipeline.to(device=device)
+if args.low_vram:
+    from microworld.utils.host_offload import offload_to_host
+    transformer.to(device)
+    vae.to(device)
+    if args.light_vae:
+        # Never used with the light decoder; meta keeps the module structure without storage.
+        vae.model.decoder.to("meta")
+        vae.model.conv2.to("meta")
+    # T5 weights stay in host memory (memory-mapped) and are streamed to the GPU module by
+    # module per encode.
+    offload_to_host(text_encoder, device)
+    import ctypes
+    import gc
+    gc.collect()
+    try:
+        # Return the freed loading buffers to the OS.
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+else:
+    pipeline.to(device=device)
+
+# Extra KV-cache room beyond the attention window under --low_vram, in chunks; the cache is
+# compacted back to the window every this many chunks.
+LOW_VRAM_KV_HEADROOM_CHUNKS = 2
+_prompt_embeds_cache = {}
 
 
 def build_input_video(video_length, sample_size, first_frame_path=None):
@@ -366,15 +447,24 @@ def stream_generate(job_id, prompt, seed, guidance_scale, num_inference_steps, r
             "keyboard_actions": keyboard_actions,
         }
         negative_prompt = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
-        prompt_embeds, negative_prompt_embeds = pipeline.encode_prompt(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            do_classifier_free_guidance=do_cfg,
-            num_videos_per_prompt=1,
-            max_sequence_length=512,
-            device=device,
-            dtype=weight_dtype,
-        )
+        prompt_key = (prompt, negative_prompt, do_cfg)
+        if prompt_key in _prompt_embeds_cache:
+            prompt_embeds, negative_prompt_embeds = _prompt_embeds_cache[prompt_key]
+        else:
+            prompt_embeds, negative_prompt_embeds = pipeline.encode_prompt(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                do_classifier_free_guidance=do_cfg,
+                num_videos_per_prompt=1,
+                max_sequence_length=512,
+                device=device,
+                dtype=weight_dtype,
+            )
+            if args.low_vram:
+                # Offloaded T5 encodes take seconds; repeated prompts reuse the embeddings.
+                if len(_prompt_embeds_cache) >= 8:
+                    _prompt_embeds_cache.pop(next(iter(_prompt_embeds_cache)))
+                _prompt_embeds_cache[prompt_key] = (prompt_embeds, negative_prompt_embeds)
 
         latent_channels = pipeline.transformer.in_dim
         latents = pipeline.prepare_latents(
@@ -405,8 +495,14 @@ def stream_generate(job_id, prompt, seed, guidance_scale, num_inference_steps, r
         num_heads = pipeline.transformer.num_heads
         head_dim = pipeline.transformer.dim // num_heads
 
-        kv_caches_cond = pipeline._create_kv_caches(num_layers, max_seq_len, num_heads, head_dim, device, weight_dtype)
-        kv_caches_uncond = pipeline._create_kv_caches(num_layers, max_seq_len, num_heads, head_dim, device, weight_dtype)
+        kv_len = max_seq_len
+        keep_tokens = args.local_attn_size * frame_seqlen
+        sink_tokens = args.sink_size * frame_seqlen
+        if args.low_vram and args.local_attn_size != -1:
+            kv_len = min(max_seq_len, keep_tokens + LOW_VRAM_KV_HEADROOM_CHUNKS * args.chunk_size * frame_seqlen)
+        kv_caches_cond = pipeline._create_kv_caches(num_layers, kv_len, num_heads, head_dim, device, weight_dtype)
+        kv_caches_uncond = (pipeline._create_kv_caches(num_layers, kv_len, num_heads, head_dim, device, weight_dtype)
+                            if do_cfg else None)
 
         start_latent_frame = 0
         if reference_latents is not None:
@@ -500,8 +596,12 @@ def stream_generate(job_id, prompt, seed, guidance_scale, num_inference_steps, r
             new_frames = f_end - f_start
             current_start_token = f_start * frame_seqlen
             seq_len_chunk = new_frames * frame_seqlen
+            if kv_len < max_seq_len:
+                for caches in (kv_caches_cond, kv_caches_uncond):
+                    if caches is not None:
+                        pipeline._compact_kv_caches(caches, keep_tokens, sink_tokens, seq_len_chunk)
             snap_cond = pipeline._snapshot_caches(kv_caches_cond)
-            snap_uncond = pipeline._snapshot_caches(kv_caches_uncond)
+            snap_uncond = pipeline._snapshot_caches(kv_caches_uncond) if do_cfg else None
 
             if args.use_dmd_pipeline:
                 backward_timesteps, backward_sigmas = pipeline._prepare_backward_sim_schedule(

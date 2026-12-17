@@ -17,6 +17,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from einops import rearrange
 from transformers import T5Tokenizer
 
+from .. import opt_config
 from ..models import AutoTokenizer, AutoencoderKLWan, WanT5EncoderModel
 from ..utils.fm_solvers import FlowDPMSolverMultistepScheduler, get_sampling_sigmas
 from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
@@ -333,7 +334,7 @@ class WanCausalPipeline(DiffusionPipeline):
             )
 
     def _create_kv_caches(self, n_layers, max_len, n_heads, h_dim, device, dtype):
-        return [
+        caches = [
             {
                 "k": torch.zeros(1, max_len, n_heads, h_dim, device=device, dtype=dtype),
                 "v": torch.zeros(1, max_len, n_heads, h_dim, device=device, dtype=dtype),
@@ -342,14 +343,44 @@ class WanCausalPipeline(DiffusionPipeline):
             }
             for _ in range(n_layers)
         ]
+        if opt_config.GENERIC:
+            # The end indices as host ints: the attention reads and advances these instead of
+            # calling .item() on the device tensors (a blocking GPU->CPU sync per layer per
+            # forward). When present they are the source of truth.
+            for c in caches:
+                c["global_end_py"] = c["local_end_py"] = 0
+        return caches
+
+    def _compact_kv_caches(self, caches, keep_tokens, sink_tokens, incoming_tokens):
+        """For caches shorter than the video (local attention only): if `incoming_tokens` new
+        tokens would not fit, keep the sink tokens and the most recent keep_tokens - sink_tokens
+        tokens and drop the rest. keep_tokens >= the attention window, so the window seen by
+        the next forward is unchanged; global positions (RoPE, current_start) are unaffected.
+        Call between chunks, before the snapshot."""
+        for c in caches:
+            mirror = "local_end_py" in c
+            local_end = c["local_end_py"] if mirror else int(c["local_end_index"])
+            if local_end + incoming_tokens <= c["k"].shape[1] or local_end <= keep_tokens:
+                continue
+            src = local_end - (keep_tokens - sink_tokens)
+            for name in ("k", "v"):
+                c[name][:, sink_tokens:keep_tokens] = c[name][:, src:local_end].clone()
+            c["local_end_index"].fill_(keep_tokens)
+            if mirror:
+                c["local_end_py"] = keep_tokens
 
     def _snapshot_caches(self, caches):
+        if opt_config.GENERIC:
+            return [(c["global_end_py"], c["local_end_py"]) for c in caches]
         return [(c["global_end_index"].clone(), c["local_end_index"].clone()) for c in caches]
 
     def _restore_caches(self, caches, snaps):
         for c, (g, l) in zip(caches, snaps):
-            c["global_end_index"].copy_(g)
-            c["local_end_index"].copy_(l)
+            if opt_config.GENERIC:
+                c["global_end_py"], c["local_end_py"] = g, l
+            else:
+                c["global_end_index"].copy_(g)
+                c["local_end_index"].copy_(l)
 
     def _set_timesteps(self, num_inference_steps, device, shift):
         if isinstance(self.scheduler, FlowMatchEulerDiscreteScheduler):

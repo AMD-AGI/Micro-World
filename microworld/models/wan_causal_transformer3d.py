@@ -18,10 +18,11 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.loaders.single_file_model import FromOriginalModelMixin
 from diffusers.models.modeling_utils import ModelMixin
 from torch import nn
+from .. import opt_config
 from ..utils import cfg_skip
 from .wan_transformer3d import WanTransformer3DModel, attention, WanLayerNorm, WanRMSNorm, Head, MLPProj, rope_params, sinusoidal_embedding_1d, WAN_CROSSATTENTION_CLASSES
 from .wan_controlnet_action import ActionModule
-from . import fused_ops
+from . import fused_ops, kv_window, norm_kernels, rope_kernels
 
 
 
@@ -46,6 +47,9 @@ def patchify_via_linear(x, patch_size, weight, bias):
 
 
 def causal_rope_apply(x, grid_sizes, freqs, start_frame=0):
+    if opt_config.GENERIC and x.is_cuda:
+        # One Triton launch with the same fp64 math (bit-identical to the code below).
+        return rope_kernels.causal_rope_apply_fused(x, grid_sizes, freqs, start_frame)
     n, c = x.size(2), x.size(3) // 2
 
     # split freqs
@@ -200,6 +204,18 @@ class CausalWanSelfAttention(nn.Module):
             }
         )
 
+    def _forward_graph(self, x, kv_cache, gctx):
+        """WAN_OPT=1 steady-state forward inside a captured CUDA/HIP graph (causal_graph_runner).
+        The KV write rows come from the device tensor gctx.write_idx and the roped window history
+        was prepared before the replay, so one kernel does norm_q/norm_k + RoPE + KV-cache write
+        (kv_window.graph_window). The runner advances the host-side end indices."""
+        q, k, v = fused_ops.fused_qkv(self, x)
+        roped_query, window_k, window_v = kv_window.graph_window(
+            self, q, k, v, kv_cache, gctx.write_idx)
+        x = attention(roped_query, window_k, window_v)
+        x = x.flatten(2)
+        return fused_ops.proj(self.o, x)
+
     def forward(
         self,
         x,
@@ -218,6 +234,9 @@ class CausalWanSelfAttention(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
             block_mask (BlockMask)
         """
+        if kv_cache is not None and "_graph_ctx" in kv_cache:
+            return self._forward_graph(x, kv_cache, kv_cache["_graph_ctx"])
+
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
         if grid_sizes.dim() == 1:
             grid_sizes = grid_sizes.unsqueeze(0).expand(b, -1)
@@ -227,17 +246,8 @@ class CausalWanSelfAttention(nn.Module):
 
         # query, key, value function
         def qkv_fn(x):
-            if fused_ops.QKV_FUSION:
+            if opt_config.GENERIC:
                 q_raw, k_raw, v_raw = fused_ops.fused_qkv(self, x)
-                if fused_ops.QKV_FUSION_SELFCHECK:
-                    ref_q, ref_k, ref_v = self.q(x), self.k(x), self.v(x)
-                    if not (torch.allclose(q_raw.float(), ref_q.float(), rtol=1e-2, atol=1e-2)
-                            and torch.allclose(k_raw.float(), ref_k.float(), rtol=1e-2, atol=1e-2)
-                            and torch.allclose(v_raw.float(), ref_v.float(), rtol=1e-2, atol=1e-2)):
-                        fused_ops._warn_once(
-                            "qkv_fusion_selfcheck",
-                            "[fused_ops] SELFCHECK MISMATCH fused_qkv(): falling back to eager q/k/v.")
-                        q_raw, k_raw, v_raw = ref_q, ref_k, ref_v
             else:
                 q_raw, k_raw, v_raw = self.q(x), self.k(x), self.v(x)
             q = self.norm_q(q_raw).view(b, s, n, d)
@@ -248,7 +258,6 @@ class CausalWanSelfAttention(nn.Module):
         q, k, v = qkv_fn(x)
         if clean_x is not None:
             _, clean_k, clean_v = qkv_fn(clean_x)
-
         #Training
         if kv_cache is None:
             F, H, W = grid_sizes[0].tolist()
@@ -363,71 +372,88 @@ class CausalWanSelfAttention(nn.Module):
         kv_cache_size = kv_cache["k"].shape[1]
         num_new_tokens = q.shape[1]
 
-        if self.local_attn_size != -1 and (current_end > kv_cache["global_end_index"].item()) and (
-                num_new_tokens + kv_cache["local_end_index"].item() > kv_cache_size):
+        # With WAN_OPT=1 the pipeline also keeps the two end indices as host ints, which saves a
+        # blocking GPU->CPU sync (.item()) per layer per forward.
+        host_idx = "global_end_py" in kv_cache
+        if host_idx:
+            prev_global_end, prev_local_end = kv_cache["global_end_py"], kv_cache["local_end_py"]
+        else:
+            prev_global_end, prev_local_end = kv_cache["global_end_index"].item(), kv_cache["local_end_index"].item()
+
+        if self.local_attn_size != -1 and (current_end > prev_global_end) and (
+                num_new_tokens + prev_local_end > kv_cache_size):
             # Eviction: shift local window left, discard oldest tokens after sink.
-            num_evicted_tokens = num_new_tokens + kv_cache["local_end_index"].item() - kv_cache_size
-            num_rolled_tokens = kv_cache["local_end_index"].item() - num_evicted_tokens - sink_tokens
+            num_evicted_tokens = num_new_tokens + prev_local_end - kv_cache_size
+            num_rolled_tokens = prev_local_end - num_evicted_tokens - sink_tokens
             kv_cache["k"][:, sink_tokens:sink_tokens + num_rolled_tokens] = \
                 kv_cache["k"][:, sink_tokens + num_evicted_tokens:sink_tokens + num_evicted_tokens + num_rolled_tokens].clone()
             kv_cache["v"][:, sink_tokens:sink_tokens + num_rolled_tokens] = \
                 kv_cache["v"][:, sink_tokens + num_evicted_tokens:sink_tokens + num_evicted_tokens + num_rolled_tokens].clone()
-            local_end_index = kv_cache["local_end_index"].item() + current_end - \
-                kv_cache["global_end_index"].item() - num_evicted_tokens
+            local_end_index = prev_local_end + current_end - prev_global_end - num_evicted_tokens
             local_start_index = local_end_index - num_new_tokens
             kv_cache["k"][:, local_start_index:local_end_index] = k  # store raw key
             kv_cache["v"][:, local_start_index:local_end_index] = v
         else:
-            local_end_index = kv_cache["local_end_index"].item() + current_end - kv_cache["global_end_index"].item()
+            local_end_index = prev_local_end + current_end - prev_global_end
             local_start_index = local_end_index - num_new_tokens
             kv_cache["k"][:, local_start_index:local_end_index] = k  # store raw key
             kv_cache["v"][:, local_start_index:local_end_index] = v
 
-        # Build the attended KV window with relative RoPE.
-        # When sink_size=1 and the local window has slid past the sink, prepend
-        # the sink frame and give it virtual frames [0..sink_frames), then place
-        # the local window at [sink_frames..combined_frames). This keeps all
-        # within-window relative distances correct.
-        window_start = max(0, local_end_index - max_attention_size)
-        prepend_sink = sink_tokens > 0 and window_start > 0
-
-        if prepend_sink:
-            sink_frame_count = self.sink_size
-            # Local window gets budget = max_attention_size - sink_tokens
-            local_win_start = max(sink_tokens, local_end_index - (max_attention_size - sink_tokens))
-            local_win_k = kv_cache["k"][:, local_win_start:local_end_index]
-            local_win_v = kv_cache["v"][:, local_win_start:local_end_index]
-            local_frame_count = local_win_k.shape[1] // frame_seqlen
-            combined_frames = sink_frame_count + local_frame_count
-
-            # Sink: virtual frames 0..sink_frame_count
-            sink_grid = grid_sizes.clone()
-            sink_grid[:, 0] = sink_frame_count
-            roped_sink_k = causal_rope_apply(
-                kv_cache["k"][:, :sink_tokens], sink_grid, freqs, start_frame=0).type_as(v)
-
-            # Local window: virtual frames sink_frame_count..combined_frames
-            local_grid = grid_sizes.clone()
-            local_grid[:, 0] = local_frame_count
-            roped_local_k = causal_rope_apply(
-                local_win_k, local_grid, freqs, start_frame=sink_frame_count).type_as(v)
-
-            window_k = torch.cat([roped_sink_k, roped_local_k], dim=1)
-            window_v = torch.cat([kv_cache["v"][:, :sink_tokens], local_win_v], dim=1)
-            q_start_frame = combined_frames - num_new_frames
+        # WAN_OPT=1: Triton RoPE into persistent window buffers whose history part is roped once
+        # per chunk (kv_window.py); same values as the reference below.
+        fast = None
+        if opt_config.GENERIC:
+            fast = kv_window.eager_window(
+                q, k, v, kv_cache, grid_sizes, freqs, current_start, local_end_index,
+                sink_tokens, max_attention_size, may_evict=self.local_attn_size != -1)
+        if fast is not None:
+            roped_query, window_k, window_v = fast
         else:
-            # No sink prepend: contiguous recent history, virtual frames start at 0.
-            raw_window_k = kv_cache["k"][:, window_start:local_end_index]
-            window_v = kv_cache["v"][:, window_start:local_end_index]
-            window_frames = raw_window_k.shape[1] // frame_seqlen
-            window_grid = grid_sizes.clone()
-            window_grid[:, 0] = window_frames
-            window_k = causal_rope_apply(
-                raw_window_k, window_grid, freqs, start_frame=0).type_as(v)
-            q_start_frame = window_frames - num_new_frames
+            # Build the attended KV window with relative RoPE.
+            # When sink_size=1 and the local window has slid past the sink, prepend
+            # the sink frame and give it virtual frames [0..sink_frames), then place
+            # the local window at [sink_frames..combined_frames). This keeps all
+            # within-window relative distances correct.
+            window_start = max(0, local_end_index - max_attention_size)
+            prepend_sink = sink_tokens > 0 and window_start > 0
 
-        roped_query = causal_rope_apply(
-            q, grid_sizes, freqs, start_frame=q_start_frame).type_as(v)
+            if prepend_sink:
+                sink_frame_count = self.sink_size
+                # Local window gets budget = max_attention_size - sink_tokens
+                local_win_start = max(sink_tokens, local_end_index - (max_attention_size - sink_tokens))
+                local_win_k = kv_cache["k"][:, local_win_start:local_end_index]
+                local_win_v = kv_cache["v"][:, local_win_start:local_end_index]
+                local_frame_count = local_win_k.shape[1] // frame_seqlen
+                combined_frames = sink_frame_count + local_frame_count
+
+                # Sink: virtual frames 0..sink_frame_count
+                sink_grid = grid_sizes.clone()
+                sink_grid[:, 0] = sink_frame_count
+                roped_sink_k = causal_rope_apply(
+                    kv_cache["k"][:, :sink_tokens], sink_grid, freqs, start_frame=0).type_as(v)
+
+                # Local window: virtual frames sink_frame_count..combined_frames
+                local_grid = grid_sizes.clone()
+                local_grid[:, 0] = local_frame_count
+                roped_local_k = causal_rope_apply(
+                    local_win_k, local_grid, freqs, start_frame=sink_frame_count).type_as(v)
+
+                window_k = torch.cat([roped_sink_k, roped_local_k], dim=1)
+                window_v = torch.cat([kv_cache["v"][:, :sink_tokens], local_win_v], dim=1)
+                q_start_frame = combined_frames - num_new_frames
+            else:
+                # No sink prepend: contiguous recent history, virtual frames start at 0.
+                raw_window_k = kv_cache["k"][:, window_start:local_end_index]
+                window_v = kv_cache["v"][:, window_start:local_end_index]
+                window_frames = raw_window_k.shape[1] // frame_seqlen
+                window_grid = grid_sizes.clone()
+                window_grid[:, 0] = window_frames
+                window_k = causal_rope_apply(
+                    raw_window_k, window_grid, freqs, start_frame=0).type_as(v)
+                q_start_frame = window_frames - num_new_frames
+
+            roped_query = causal_rope_apply(
+                q, grid_sizes, freqs, start_frame=q_start_frame).type_as(v)
         self._record_attn_stats(
             roped_query,
             window_k,
@@ -436,12 +462,16 @@ class CausalWanSelfAttention(nn.Module):
         )
         x = attention(roped_query, window_k, window_v)
 
-        kv_cache["global_end_index"].fill_(current_end)
-        kv_cache["local_end_index"].fill_(local_end_index)
+        if host_idx:
+            kv_cache["global_end_py"] = current_end
+            kv_cache["local_end_py"] = local_end_index
+        else:
+            kv_cache["global_end_index"].fill_(current_end)
+            kv_cache["local_end_index"].fill_(local_end_index)
         
         # output
         x = x.flatten(2)
-        x = self.o(x)
+        x = fused_ops.proj(self.o, x)
         return x
 
 
@@ -508,6 +538,7 @@ class CausalWanAttentionBlock(nn.Module):
         current_start=0,
         clean_x=None,
         e_clean=None,
+        frame_seqlen=None,
     ):
         r"""
         Args:
@@ -518,7 +549,13 @@ class CausalWanAttentionBlock(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
             kv_cache(dict, optional): KV cache for inference acceleration
             current_start(int): Token offset for RoPE positioning with KV cache
+            frame_seqlen(int, optional): WAN_OPT=1 per-frame AdaLN; e is then this block's
+                full modulation [B, F, 6, C] fp32 with F * frame_seqlen == L
         """
+        if frame_seqlen is not None:
+            return self._forward_frames(
+                x, e, seq_lens, grid_sizes, freqs, context, context_lens, dtype,
+                kv_cache, current_start, frame_seqlen)
         if e.dim() == 3:
             e = (self.modulation + e).chunk(6, dim=1)
         elif e.dim() == 4:
@@ -532,9 +569,8 @@ class CausalWanAttentionBlock(nn.Module):
                 e_clean = [ei.squeeze(2) for ei in e_clean]
 
         # self-attention
-        # AdaLN modulate/gated-residual are fused via fused_ops (see that module
-        # for the WAN_ADALN_FUSION=eager|script backend switch; default 'eager'
-        # is numerically identical to the original inline expr).
+        # AdaLN modulate/gated-residual go through fused_ops (TorchScript-fused with
+        # WAN_OPT=1, otherwise the original inline expressions).
         temp_x = fused_ops.modulate(self.norm1(x), e[0], e[1])
         temp_x = temp_x.to(dtype)
         clean_temp_x = None
@@ -557,7 +593,7 @@ class CausalWanAttentionBlock(nn.Module):
             temp_x = fused_ops.modulate(self.norm2(x), e[3], e[4])
             temp_x = temp_x.to(dtype)
 
-            y = self.ffn(temp_x)
+            y = fused_ops.ffn(self.ffn, temp_x)
             x = fused_ops.gated_residual(x, y, e[5])
             x = x.to(dtype)
             return x
@@ -570,6 +606,30 @@ class CausalWanAttentionBlock(nn.Module):
                 clean_x = clean_x.to(dtype)
                 clean_x = cross_attn_ffn(clean_x, context, context_lens, e_clean)
             return x, clean_x
+        return x
+
+    def _forward_frames(self, x, e, seq_lens, grid_sizes, freqs, context, context_lens,
+                        dtype, kv_cache, current_start, frame_seqlen):
+        # WAN_OPT=1 per-frame AdaLN: e is this block's full modulation [B, F, 6, C] fp32
+        # (self.modulation already added), broadcast over each frame's frame_seqlen tokens
+        # inside the Triton kernels. Same fp32 math as the per-token path.
+        if norm_kernels.ln_modulate_ok(x, e, self.norm1):
+            temp_x = norm_kernels.ln_modulate_frames(x, e, 0, frame_seqlen, dtype, self.norm1.eps)
+        else:
+            temp_x = norm_kernels.modulate_frames(self.norm1(x), e, 0, frame_seqlen, dtype)
+        y = self.self_attn(temp_x, seq_lens, grid_sizes, freqs,
+                           kv_cache=kv_cache, current_start=current_start)
+        x = norm_kernels.gated_residual_frames(x, y, e, 2, frame_seqlen, dtype)
+        y = self.cross_attn(self.norm3(x), context, context_lens, dtype)
+        if norm_kernels.ln_modulate_ok(x, e, self.norm2) and y.dtype == x.dtype:
+            # residual add + LayerNorm + modulate in one pass (also returns x + y)
+            x, temp_x = norm_kernels.ln_modulate_frames(
+                x, e, 3, frame_seqlen, dtype, self.norm2.eps, y=y)
+        else:
+            x = x + y
+            temp_x = norm_kernels.modulate_frames(self.norm2(x), e, 3, frame_seqlen, dtype)
+        y = fused_ops.ffn(self.ffn, temp_x)
+        x = norm_kernels.gated_residual_frames(x, y, e, 5, frame_seqlen, dtype)
         return x
 
     def forward(self, x, **kwargs):
